@@ -12,7 +12,7 @@ server.on('upgrade', (req, sock) => {
   sock.setNoDelay(true);
   const c = { sock, buf: Buffer.alloc(0), room: null, id: 0, alive: true, count: 0, tries: 0 };
   clients.add(c);
-  sock.on('data', d => { c.alive = true; c.buf = Buffer.concat([c.buf, d]); parse(c); });
+  sock.on('data', d => { c.buf = Buffer.concat([c.buf, d]); parse(c); });
   const end = () => { if (clients.delete(c)) leave(c); sock.destroy(); };
   sock.on('close', end); sock.on('error', end);
 });
@@ -42,7 +42,7 @@ function parse(c) {
     c.buf = b.subarray(o + 4 + n);
     if (op === 8) return bye(c, 1000);
     if (op === 9) c.sock.write(frame(10, data.subarray(0, 125)));
-    if (op === 1) { if (++c.count > MAX_RATE) return bye(c, 1008); handle(c, data.toString('utf8')); }
+    if (op === 1) { c.alive = true; if (++c.count > MAX_RATE) return bye(c, 1008); handle(c, data.toString('utf8')); }
   }
 }
 function handle(c, m) {
