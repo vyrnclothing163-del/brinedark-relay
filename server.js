@@ -21,23 +21,28 @@ function frame(op, data) {
   const n = data.length, h = n < 126 ? Buffer.from([0x80 | op, n]) : Buffer.from([0x80 | op, 126, n >> 8, n & 255]);
   return Buffer.concat([h, data]);
 }
+function bye(c, code) { // proper goodbye, so proxies pass it on at once
+  if (!clients.delete(c)) return; leave(c);
+  if (!c.sock.destroyed) c.sock.end(frame(8, Buffer.from([code >> 8, code & 255])));
+  setTimeout(() => c.sock.destroy(), 1500).unref();
+}
 function send(c, text) {
   if (c.sock.destroyed) return;
-  if (c.sock.writableLength > 1 << 20) return c.sock.destroy(); // too slow to keep up
+  if (c.sock.writableLength > 1 << 20) return bye(c, 1008); // too slow to keep up
   c.sock.write(frame(1, Buffer.from(text)));
 }
 function parse(c) {
-  while (c.buf.length >= 2) {
+  while (c.buf.length >= 2 && clients.has(c)) {
     const b = c.buf, op = b[0] & 15, fin = b[0] & 128, masked = b[1] & 128; let n = b[1] & 127, o = 2;
     if (n === 126) { if (b.length < 4) return; n = b.readUInt16BE(2); o = 4; }
-    if (n === 127 || n > MAX_MSG || !masked || !fin) return c.sock.destroy();
+    if (n === 127 || n > MAX_MSG || !masked || !fin) return bye(c, 1009);
     if (b.length < o + 4 + n) return;
     const mask = b.subarray(o, o + 4), data = Buffer.from(b.subarray(o + 4, o + 4 + n));
     for (let i = 0; i < n; i++) data[i] ^= mask[i & 3];
     c.buf = b.subarray(o + 4 + n);
-    if (op === 8) return c.sock.end(frame(8, Buffer.alloc(0)));
+    if (op === 8) return bye(c, 1000);
     if (op === 9) c.sock.write(frame(10, data.subarray(0, 125)));
-    if (op === 1) { if (++c.count > MAX_RATE) return c.sock.destroy(); handle(c, data.toString('utf8')); }
+    if (op === 1) { if (++c.count > MAX_RATE) return bye(c, 1008); handle(c, data.toString('utf8')); }
   }
 }
 function handle(c, m) {
@@ -50,7 +55,7 @@ function handle(c, m) {
     send(c, 'R' + code + '|1|1');
   } else if (k === 'J') {
     if (c.room) return;
-    if (++c.tries > MAX_TRIES) { send(c, 'EToo many tries'); return c.sock.end(); }
+    if (++c.tries > MAX_TRIES) { send(c, 'EToo many tries'); return bye(c, 1008); }
     const r = rooms.get(rest);
     if (!r) return send(c, 'ENo room with that code');
     if (r.players.size >= MAX_PLAYERS) return send(c, 'EThat room is full');
@@ -66,5 +71,5 @@ function leave(c) {
   else for (const p of r.players.values()) send(p, 'L' + c.id);
 }
 setInterval(() => { for (const c of clients) c.count = 0; }, 1000).unref();
-setInterval(() => { for (const c of clients) { if (!c.alive) { c.sock.destroy(); continue; } c.alive = false; c.sock.write(frame(9, Buffer.alloc(0))); } }, 25000).unref();
+setInterval(() => { for (const c of clients) { if (!c.alive) { bye(c, 1001); continue; } c.alive = false; c.sock.write(frame(9, Buffer.alloc(0))); } }, 25000).unref();
 server.listen(process.env.PORT || 8130, process.env.HOST || '0.0.0.0', () => console.log('relay ready'));
