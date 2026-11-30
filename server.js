@@ -124,5 +124,5 @@ function leave(c) {
 setInterval(() => { for (const c of clients) c.count = 0; }, 1000).unref();
 setInterval(() => wrong.clear(), 600000).unref(); setInterval(() => { wrongAll = 0; for (const [k, t] of bans) if (t < Date.now()) bans.delete(k); }, 3600000).unref();
 setInterval(() => { asks.clear(); for (const c of clients) c.tries = 0; }, 60000).unref();
-setInterval(() => { for (const c of clients) { if (!c.alive) { bye(c, 1001); continue; } c.alive = false; c.sock.write(frame(9, Buffer.alloc(0))); } }, 25000).unref();
+setInterval(() => { for (const c of clients) { if (!c.alive) { bye(c, 1001); continue; } c.alive = false; c.sock.write(frame(9, Buffer.alloc(0))); } }, 10000).unref();
 server.listen(process.env.PORT || 8130, process.env.HOST || '0.0.0.0', () => console.log('relay ready'));
