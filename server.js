@@ -4,6 +4,15 @@ const MAX_PLAYERS = 6, MAX_MSG = 16384, MAX_RATE = 120, MAX_ROOMS = 2000, MAX_TR
 const clients = new Set();
 const rooms = new Map(); // code -> { code, host, next, players: Map(id -> client), ver, pub, meta, banned: Set }
 const asks = new Map(); // address -> room requests in the last minute
+const bans = new Map(); // scrambled device or address -> time the ban ends
+const byFriend = new Map(); // friend code -> client
+const wrong = new Map(); // address -> wrong staff codes in the last ten minutes
+let wrongAll = 0; // wrong staff codes from everyone in the last hour
+// The staff code lives only in the server's own settings (ADMIN_CODE), never in the game or in this file.
+const CODE = process.env.ADMIN_CODE || '', BAN_HOURS = 24 * 30, FOREVER = new Set((process.env.BANNED || '').split(/[\s,]+/).filter(Boolean));
+const sha = t => crypto.createHash('sha256').update(t).digest();
+const banned = c => FOREVER.has(c.dev) || (bans.get(c.dev) || 0) > Date.now() || (bans.get(c.who) || 0) > Date.now();
+const tag = c => crypto.createHash('sha256').update('log' + c.dev).digest('hex').slice(0, 10);
 const salt = crypto.randomBytes(16); // addresses are only kept in memory, scrambled, to limit guessing and keep removed players out
 
 const server = http.createServer((q, s) => { s.writeHead(200, { 'Content-Type': 'text/plain' }); s.end('Brinedark relay: ' + rooms.size + ' rooms'); });
@@ -12,7 +21,7 @@ server.on('upgrade', (req, sock) => {
   if (!key || clients.size >= 400) return sock.destroy();
   sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64') + '\r\n\r\n');
   sock.setNoDelay(true);
-  const c = { sock, buf: Buffer.alloc(0), room: null, id: 0, alive: true, count: 0, tries: 0, who: crypto.createHash('sha256').update(salt).update(String((req.headers['x-forwarded-for'] || '').split(',')[0] || sock.remoteAddress)).digest('hex').slice(0, 16) };
+  const c = { sock, buf: Buffer.alloc(0), room: null, id: 0, alive: true, count: 0, tries: 0, dev: '', friend: '', share: false, meta: '0,0,0', staff: false, reports: 0, who: crypto.createHash('sha256').update(salt).update(String((req.headers['x-forwarded-for'] || '').split(',')[0] || sock.remoteAddress)).digest('hex').slice(0, 16) };
   clients.add(c);
   sock.on('data', d => { c.buf = Buffer.concat([c.buf, d]); parse(c); });
   const end = () => { if (clients.delete(c)) leave(c); sock.destroy(); };
@@ -58,11 +67,29 @@ function open(c, ver, pub) {
 function enter(c, r) {
   c.room = r; c.id = r.next++; send(c, 'R' + r.code + '|' + c.id + '|' + r.host);
   for (const p of r.players.values()) { send(p, 'P' + c.id); send(c, 'P' + p.id); }
-  r.players.set(c.id, c);
+  r.players.set(c.id, c); for (const p of r.players.values()) if (p.staff && p !== c) send(c, 'O' + p.id); if (c.staff) for (const p of r.players.values()) send(p, 'O' + c.id);
 }
 const openTo = (c, ver) => [...rooms.values()].filter(r => r.pub && r.ver === ver && r.players.size < MAX_PLAYERS && !r.banned.has(c.who));
 function handle(c, m) {
   const k = m[0], rest = m.slice(1);
+  if ('CJQG'.includes(k) && banned(c)) { send(c, 'EYou are banned from online rooms'); return bye(c, 1008); }
+  if (k === 'D') { // who is this: scrambled device, friend code, may friends join, name
+    const p = rest.split('|'); if (c.dev || !/^[0-9a-f]{32}$/.test(p[0]) || !/^\d{8}$/.test(p[1] || '') || !/^\d{1,2},\d{1,2},\d{1,2}$/.test(p[3] || '')) return;
+    c.dev = sha('brinedark' + p[0]).toString('hex').slice(0, 24); c.friend = p[1]; c.share = p[2] === '1'; c.meta = p[3]; byFriend.set(c.friend, c); return;
+  }
+  if (k === 'A') { // staff code
+    const n = wrong.get(c.who) || 0; if (!CODE || CODE.length < 6) return send(c, 'A0The server has no staff code yet'); if (n >= 5 || wrongAll >= 60) return send(c, 'A0Locked. Try again later');
+    if (crypto.timingSafeEqual(sha(rest), sha(CODE))) { c.staff = true; wrong.delete(c.who); send(c, 'A1'); if (c.room) for (const p of c.room.players.values()) send(p, 'O' + c.id); } else { wrong.set(c.who, n + 1); wrongAll++; send(c, 'A0Wrong code'); console.log('wrong staff code'); } return;
+  }
+  if (k === 'W') { // which of my friends are playing
+    if (!ask(c)) { send(c, 'EToo many tries. Wait a minute'); return bye(c, 1008); } const out = []; for (const f of rest.split(',').slice(0, 8)) { const p = byFriend.get(f); if (p && clients.has(p) && p.friend === f) out.push(f + ',' + p.meta + ',' + (p.share && p.room && p.room.players.size < MAX_PLAYERS && !p.room.banned.has(c.who) ? p.room.code : '')); } return send(c, 'W' + out.join(';'));
+  }
+  if (k === 'Y' && c.room) { // report: written to the server log, scrambled
+    const p = c.room.players.get(+rest.split('|')[0]), why = String(rest.split('|')[1] || '').replace(/[^a-z ]/gi, '').slice(0, 20); if (p && p !== c && ++c.reports <= 6) console.log('REPORT', why, 'about', tag(p), p.dev, 'by', tag(c), 'room', c.room.code); return send(c, 'Y');
+  }
+  if (k === 'Z' && c.room && c.staff) { // ban hammer
+    const p = c.room.players.get(+rest); if (p && p !== c && !p.staff) { const until = Date.now() + BAN_HOURS * 3600e3; if (p.dev) bans.set(p.dev, until); bans.set(p.who, Date.now() + 3600e3 * 12); c.room.banned.add(p.who); console.log('BAN', p.dev); send(p, 'EYou have been banned'); send(c, 'YBanned'); bye(p, 1000); } return;
+  }
   if (k === 'C') {
     if (c.room) return;
     if (!ask(c)) { send(c, 'EToo many tries. Wait a minute'); return bye(c, 1008); }
@@ -83,16 +110,19 @@ function handle(c, m) {
     if (!ask(c)) { send(c, 'EToo many tries. Wait a minute'); return bye(c, 1008); }
     send(c, 'G' + openTo(c, +rest).sort((a, b) => b.players.size - a.players.size).slice(0, 12).map(r => r.code + ',' + r.players.size + ',' + (r.meta || '0,0,0,0')).join(';'));
   } else if (k === 'U' && c.room && c.id === c.room.host) { if (/^\d{1,2},\d{1,2},\d{1,2},\d{1,2}$/.test(rest)) c.room.meta = rest; }
-  else if (k === 'K' && c.room && c.id === c.room.host) { const p = c.room.players.get(+rest); if (p && p !== c) { c.room.banned.add(p.who); send(p, 'EThe host removed you'); bye(p, 1000); } }
+  else if (k === 'K' && c.room && (c.id === c.room.host || c.staff)) { const p = c.room.players.get(+rest); if (p && p !== c && !p.staff) { c.room.banned.add(p.who); send(p, c.staff ? 'EYou were kicked' : 'EThe host removed you'); bye(p, 1000); } }
   else if (k === 'B' && c.room) { for (const p of c.room.players.values()) if (p !== c) send(p, 'M' + c.id + '|' + rest); }
   else if (k === 'T' && c.room) { const i = rest.indexOf('|'), p = c.room.players.get(+rest.slice(0, i)); if (p) send(p, 'M' + c.id + '|' + rest.slice(i + 1)); }
 }
 function leave(c) {
-  const r = c.room; if (!r) return; c.room = null; r.players.delete(c.id);
-  if (c.id === r.host) { for (const p of r.players.values()) { p.room = null; send(p, 'X'); } rooms.delete(r.code); }
+  const r = c.room; if (!r) { if (byFriend.get(c.friend) === c) byFriend.delete(c.friend); return; } c.room = null; r.players.delete(c.id);
+  if (byFriend.get(c.friend) === c) byFriend.delete(c.friend);
+  if (c.id === r.host && r.ver >= 11 && r.players.size) { r.host = Math.min(...r.players.keys()); for (const p of r.players.values()) { send(p, 'L' + c.id); send(p, 'N' + r.host); } }
+  else if (c.id === r.host) { for (const p of r.players.values()) { p.room = null; send(p, 'X'); } rooms.delete(r.code); }
   else for (const p of r.players.values()) send(p, 'L' + c.id);
 }
 setInterval(() => { for (const c of clients) c.count = 0; }, 1000).unref();
+setInterval(() => wrong.clear(), 600000).unref(); setInterval(() => { wrongAll = 0; for (const [k, t] of bans) if (t < Date.now()) bans.delete(k); }, 3600000).unref();
 setInterval(() => { asks.clear(); for (const c of clients) c.tries = 0; }, 60000).unref();
 setInterval(() => { for (const c of clients) { if (!c.alive) { bye(c, 1001); continue; } c.alive = false; c.sock.write(frame(9, Buffer.alloc(0))); } }, 25000).unref();
 server.listen(process.env.PORT || 8130, process.env.HOST || '0.0.0.0', () => console.log('relay ready'));
